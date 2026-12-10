@@ -85,7 +85,7 @@
   <p class="note">If the auto-detected contact looks wrong, scrub to the frame where your hand meets the ball and tap “Contact is here”.</p>
 </div>
 
-<video id="vid" playsinline muted preload="auto" class="hidden"></video>
+<video id="vid" playsinline webkit-playsinline muted preload="auto" style="position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none"></video>
 
 <script type="module">
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
@@ -113,7 +113,13 @@ const vid = $("vid"); let landmarker = null, frames = null, fileFps = 30, recFps
 })();
 
 // ---------------------------------------------------------------- video helpers
-const seek = t => new Promise(r => { const f = () => { vid.removeEventListener("seeked", f); r(); }; vid.addEventListener("seeked", f); vid.currentTime = t; });
+const seek = t => new Promise(r => {
+  if (Math.abs(vid.currentTime - t) < 1e-4 && vid.readyState >= 2) return r();
+  let done = false; const fin = () => { if (done) return; done = true; vid.removeEventListener("seeked", fin); r(); };
+  vid.addEventListener("seeked", fin); setTimeout(fin, 2000); vid.currentTime = t; });
+const waitFor = (ev, ms) => new Promise(r => { let done=false; const fin=()=>{ if(done) return; done=true; vid.removeEventListener(ev, fin); r(); }; vid.addEventListener(ev, fin); setTimeout(fin, ms); });
+window.addEventListener("error", e => { $("status").textContent = "Error: " + e.message; });
+window.addEventListener("unhandledrejection", e => { $("status").textContent = "Error: " + (e.reason && e.reason.message || e.reason); });
 
 async function detectFileFps() {
   // play briefly and read frame timestamps; fall back to 30
@@ -145,8 +151,15 @@ function drawFrame(canvas, lm, extra) {
 $("file").addEventListener("change", async e => {
   const f = e.target.files[0]; if (!f) return;
   if (!landmarker) { $("status").textContent = "Pose model still loading — try again in a moment."; return; }
-  vid.src = URL.createObjectURL(f);
-  await new Promise(r => vid.onloadeddata = r);
+  $("status").textContent = "Opening clip…";
+  try {
+    vid.src = URL.createObjectURL(f); vid.load();
+    await waitFor("loadedmetadata", 8000);
+    // iOS Safari won't decode frames until the video has played once
+    try { await vid.play(); } catch {}
+    await waitFor("timeupdate", 1500); vid.pause();
+    if (!vid.videoWidth) throw new Error("Safari couldn't open this video. Try exporting it from Photos as 'Most Compatible'.");
+  } catch (err) { $("status").textContent = err.message; return; }
   $("status").textContent = "Reading frame rate…";
   fileFps = await detectFileFps();
   const sel = +$("fps").value; recFps = sel || fileFps;
