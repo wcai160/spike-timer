@@ -98,7 +98,7 @@ const BONES=[[L_SH,R_SH],[L_SH,L_EL],[L_EL,L_WR],[R_SH,R_EL],[R_EL,R_WR],[L_SH,L
   [L_HIP,L_KN],[L_KN,L_AN],[R_HIP,R_KN],[R_KN,R_AN],[L_AN,L_HE],[L_HE,L_TO],[R_AN,R_HE],[R_HE,R_TO],[L_WR,L_IX],[R_WR,R_IX]];
 
 const $ = id => document.getElementById(id);
-const vid = $("vid"); let landmarker = null, frames = null, fileFps = 30, recFps = 120, res = null, cal = [];
+const vid = $("vid"); let tsClock = 0; let landmarker = null, frames = null, fileFps = 30, recFps = 120, res = null, cal = [];
 
 // ---------------------------------------------------------------- model
 (async () => {
@@ -194,7 +194,7 @@ async function runAnalysis() {
   frames = [];
   for (let i = 0; i < n; i++) {
     await seek((i + 0.5) / fileFps);
-    const r = landmarker.detectForVideo(vid, i * 10 + 1);   // any increasing timestamp
+    tsClock += 33; const r = landmarker.detectForVideo(vid, tsClock);   // MediaPipe needs timestamps that never go backwards, across runs too
     frames.push(r.landmarks && r.landmarks[0] ? r.landmarks[0].map(p => [p.x * W, p.y * H]) : null);
     if (i % 5 === 0) { $("prog").value = i / n; $("status").textContent = `Pose ${i}/${n} frames…`; }
   }
@@ -247,10 +247,23 @@ function analyze(raw, fps, hand, heightM, contactOverride=null) {
   const t = kp.map((_,i)=>i/fps), com = kp.map(centerOfMass), pal = kp.map(k=>palm(k,hand));
   const feet = kp.map(k=>Math.max(k[L_HE][1],k[R_HE][1],k[L_TO][1],k[R_TO][1]));
   const bodyPx = median(kp.map(k=>norm(sub(k[L_AN],k[L_KN]))+norm(sub(k[L_KN],k[L_HIP]))+norm(sub(mid(k[L_SH],k[R_SH]),mid(k[L_HIP],k[R_HIP])))+norm(sub(mid(k[L_SH],k[R_SH]),k[NOSE]))));
-  const ground = pct(feet, .95);
-  // longest airborne run = the jump
-  let best=[0,0], s=-1; feet.concat([ground]).forEach((y,i)=>{ const air = ground-y > 0.03*bodyPx && i<T; if (air && s<0) s=i; if (!air && s>=0){ if(i-s>best[1]-best[0]) best=[s,i]; s=-1; } });
-  const [to, ld] = best; if (ld-to < 4) throw new Error("no jump found — are your feet in the frame the whole time?");
+  // The floor's height in the image changes as you run toward/away from the camera, so find the
+  // jump first (highest point of the hips), then use the floor where you took off.
+  const hipY = sg(kp.map(k=>(k[L_HIP][1]+k[R_HIP][1])/2), fps, 0.15);
+  let pk = 0; for (let i=1;i<T;i++) if (hipY[i] < hipY[pk]) pk = i;
+  // Walk out from the peak until the feet stop dropping in the image and the legs are extended:
+  // that's the takeoff plant (going back) and the touchdown (going forward).
+  const leg = feet.map((y,i)=>y-hipY[i]), legMax = pct(leg.slice(Math.max(0,pk-fps), Math.min(T,pk+fps)), .9);
+  const eps = 0.004*bodyPx;
+  const low = i => feet[i] - hipY[pk] > legMax + 0.05*bodyPx;   // feet well below where they hang at the apex
+  let to = pk; while (to > 0 && !(low(to) && feet[to-1] <= feet[to] + eps && leg[to] > 0.85*legMax)) to--;
+  let ld = pk; while (ld < T-1 && !(low(ld) && feet[ld+1] <= feet[ld] + eps && leg[ld] > 0.8*legMax)) ld++;
+  // sub-frame takeoff: when the feet rise 2% of body length off the plant
+  const lift = 0.02*bodyPx, dF = feet[to]-feet[to+1], toF = to + (dF > lift ? lift/dF : 1);
+  const groundTo = feet[to];
+  const ground = groundTo;
+  if (ld-to < 4) throw new Error("no jump found — are your feet in the frame the whole time?");
+  if (to === 0) throw new Error("clip starts mid-air — include the takeoff");
   // ballistic fit of COM height (trim ends)
   const trim = Math.max(1, Math.floor(0.12*(ld-to))), xs=[], ys=[];
   for (let i=to+trim;i<ld-trim;i++){ xs.push(t[i]); ys.push(com[i][1]); }
@@ -270,8 +283,16 @@ function analyze(raw, fps, hand, heightM, contactOverride=null) {
     if (bi<0) throw new Error("hitting hand never went above the shoulder in flight"); ci = subPeak(speed, bi); method = "auto (peak hand speed)"; }
   const contactT = ci/fps, hc = interp(pal, ci), cc = interp(com, ci), nose = interp(kp.map(k=>k[NOSE]), ci);
   const dir = Math.sign(com[ld-1][0]-com[to][0]) || 1, dtMs = (contactT-apexT)*1000;
-  return { fps, T, kp, com, pal, speed, ground, to, ld, fitY, apexT, contactT, ci, method, ppm, src, gScale, heightM, dtMs,
-    jumpM: (fitY(t[to]) - apexY)/ppm,
+  const warn = [];
+  if (gScale > 0 && src !== "gravity fit") { const off = gScale/ppm - 1; if (Math.abs(off) > 0.2) warn.push(`Your ${src} scale and the gravity check disagree by ${Math.round(Math.abs(off)*100)}%, so heights may be off. Re-tap the net (its top, then the floor straight below it, right where you jump).`); }
+  if (gScale <= 0) warn.push("The jump arc doesn't look like a real jump; pose tracking may have lost you. Get closer, or film with less clutter behind you.");
+  const jm = (fitY(toF/fps) - apexY)/ppm, ch = (ground-hc[1])/ppm;
+  if (jm > 1.1 || jm < 0.1) warn.push(`A ${Math.round(jm*39.37)}-inch jump is implausible, so treat these numbers as wrong.`);
+  if (ch > 3.8 || ch < 1.5) warn.push(`A contact height of ${ch.toFixed(2)} m is implausible.`);
+  if (fps < 60 && contactOverride===null) warn.push("At this frame rate the auto contact guess is unreliable — scrub to the frame where your hand meets the ball and tap “Contact is here”.");
+  const flight = (ld-toF)/fps, jFlight = G*flight*flight/8;
+  return { warn, jFlight, fps, T, kp, com, pal, speed, ground, to, ld, fitY, apexT, contactT, ci, method, ppm, src, gScale, heightM, dtMs,
+    jumpM: (fitY(toF/fps) - apexY)/ppm,
     contactH: (ground-hc[1])/ppm,
     aboveCom: (cc[1]-hc[1])/ppm,
     aboveHead: (nose[1]-0.12*bodyPx-hc[1])/ppm,
@@ -290,7 +311,9 @@ function render() {
     ["Contact in front", `${Math.round(r.inFront*100)} cm`], ["Jump (COM rise)", `${Math.round(r.jumpM*100)} cm · ${f(r.jumpM*39.37,1)} in`]];
   $("metrics").innerHTML = m.map(([k,v])=>`<div class="metric"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("");
   const gs = r.gScale>0 ? ` Gravity check: ${Math.round(100*(r.gScale/r.ppm-1))}% off (under ±10% is good).` : "";
-  $("scaleNote").textContent = `Scale from ${r.src}. Contact: ${r.method}. Timing resolution ±${Math.round(500/r.fps)} ms.` + gs;
+  $("scaleNote").innerHTML = (r.warn.length ? `<span style="color:#ffb020">⚠ ${r.warn.join("<br>⚠ ")}</span><br>` : "")
+    + `Scale from ${r.src}. Contact: ${r.method}. Timing resolution ±${Math.round(500/r.fps)} ms.` + gs
+    + ` Flight-time check: ${Math.round(r.jFlight*39.37)} in (this one ignores scale; it reads a little high if you land with bent legs).`;
   for (const id of ["resCard","chartCard","viewCard"]) $(id).classList.remove("hidden");
   drawChart(); $("scrub").max = r.T-1; $("scrub").value = Math.round(r.ci); showView();
 }
