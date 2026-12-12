@@ -256,8 +256,10 @@ function analyze(raw, fps, hand, heightM, contactOverride=null) {
   const leg = feet.map((y,i)=>y-hipY[i]), legMax = pct(leg.slice(Math.max(0,pk-fps), Math.min(T,pk+fps)), .9);
   const eps = 0.004*bodyPx;
   const low = i => feet[i] - hipY[pk] > legMax + 0.05*bodyPx;   // feet well below where they hang at the apex
-  let to = pk; while (to > 0 && !(low(to) && feet[to-1] <= feet[to] + eps && leg[to] > 0.85*legMax)) to--;
-  let ld = pk; while (ld < T-1 && !(low(ld) && feet[ld+1] <= feet[ld] + eps && leg[ld] > 0.8*legMax)) ld++;
+  const lim = Math.round(1.0*fps);
+  let to = pk; while (to > Math.max(0, pk-lim) && !(low(to) && feet[to-1] <= feet[to] + eps && leg[to] > 0.85*legMax)) to--;
+  // landing: feet back down near the floor and no longer dropping (legs may already be deep in a crouch)
+  let ld = pk; while (ld < Math.min(T-1, pk+lim) && !(low(ld) && feet[ld+1] <= feet[ld] + eps)) ld++;
   // sub-frame takeoff: when the feet rise 2% of body length off the plant
   const lift = 0.02*bodyPx, dF = feet[to]-feet[to+1], toF = to + (dF > lift ? lift/dF : 1);
   const groundTo = feet[to];
@@ -267,7 +269,10 @@ function analyze(raw, fps, hand, heightM, contactOverride=null) {
   // ballistic fit of COM height (trim ends)
   const trim = Math.max(1, Math.floor(0.12*(ld-to))), xs=[], ys=[];
   for (let i=to+trim;i<ld-trim;i++){ xs.push(t[i]); ys.push(com[i][1]); }
-  const [a2,a1,a0] = polyfit2(xs, ys), apexT = -a1/(2*a2), apexY = a0 - a1*a1/(4*a2), fitY = tt => a2*tt*tt+a1*tt+a0;
+  if (xs.length < 4) throw new Error("the jump is too short to measure at this frame rate");
+  const [a2,a1,a0] = polyfit2(xs, ys);
+  if (!(a2 > 0)) throw new Error("couldn't find a clean jump arc — check that the whole jump and landing are in frame");
+  const apexT = -a1/(2*a2), apexY = a0 - a1*a1/(4*a2), fitY = tt => a2*tt*tt+a1*tt+a0;
   // scale: net taps > player height > gravity
   const gScale = 2*a2/G, netM = +$("net").value;
   let ppm, src;
